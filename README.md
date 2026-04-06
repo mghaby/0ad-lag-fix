@@ -12,42 +12,111 @@ multiplayer — everyone just needs to run the same patched build.
 | **Parallel unit movement** | Runs each unit's path-following calculation on all available CPU cores instead of one, using the game's existing thread pool |
 | **Visibility early-exit** | Skips the entire visibility-region scan on turns where nothing moved (saves ~16 000 redundant checks per turn on a 256-tile map) |
 
-## How to build (macOS / Linux)
+---
 
-```bash
-# 1. Clone 0 A.D. (shallow clone is fine)
+## Build instructions
+
+### Windows
+
+**Prerequisites** — install these first (all free):
+
+| Tool | Where to get it |
+|---|---|
+| **Visual Studio 2022 Community** | https://visualstudio.microsoft.com/vs/community/ — tick **"Desktop development with C++"** during install |
+| **Git for Windows** | https://git-scm.com/download/win |
+| **SVN client** | https://sliksvn.com/download/ (command-line) *or* https://tortoisesvn.net (GUI) — needed to download prebuilt game libraries |
+
+Once the above are installed, open a **Git Bash** or **Command Prompt** window and run:
+
+```bat
+:: 1. Clone 0 A.D.
 git clone --depth=1 https://gitea.wildfiregames.com/0ad/0ad.git
 cd 0ad
 
-# 2. Apply the patch
-git apply /path/to/0ad-lag-fix.patch
-#    (or: curl the raw patch URL from this repo and pipe it straight in)
-#    git apply <(curl -sL https://raw.githubusercontent.com/mghaby/0ad-lag-fix/main/0ad-lag-fix.patch)
+:: 2. Download the lag-fix patch and apply it
+curl -L https://raw.githubusercontent.com/mghaby/0ad-lag-fix/main/0ad-lag-fix.patch -o 0ad-lag-fix.patch
+git apply 0ad-lag-fix.patch
 
-# 3. Build (standard 0 A.D. build instructions)
-#    macOS:
-./build/workspaces/update-workspaces.sh
-make -C build/workspaces/gcc/ config=release
+:: 3. Download prebuilt Windows libraries (~500 MB, takes a few minutes)
+libraries\get-windows-libs.bat
 
-#    Ubuntu/Debian:
-sudo apt install libboost-dev libcurl4-gnutls-dev libenet-dev \
-    libfmt-dev libfreetype-dev libgl-dev libminiupnpc-dev \
-    libogg-dev libopenal-dev libpng-dev libsdl2-dev libvorbis-dev \
-    libwxgtk3.2-dev libxml2-dev zlib1g-dev
+:: 4. Generate the Visual Studio 2022 solution
+build\workspaces\update-workspaces.bat
+```
+
+Then build the game:
+
+**Option A — Visual Studio GUI (easier):**
+1. Open `build\workspaces\vs2022\pyrogenesis.sln`
+2. In the toolbar, change the configuration to **Release** and platform to **x64**
+3. Click **Build → Build Solution** (Ctrl+Shift+B) — takes 10–20 min first time
+4. The game executable ends up in `binaries\system\pyrogenesis.exe`
+
+**Option B — command line (faster, no GUI needed):**
+```bat
+msbuild build\workspaces\vs2022\pyrogenesis.sln /p:Configuration=Release /p:Platform=x64 /m
+```
+
+To launch the game after building:
+```bat
+binaries\system\pyrogenesis.exe
+```
+
+---
+
+### macOS
+
+**Prerequisites:** Xcode Command Line Tools (`xcode-select --install`)
+
+```bash
+# 1. Clone 0 A.D.
+git clone --depth=1 https://gitea.wildfiregames.com/0ad/0ad.git
+cd 0ad
+
+# 2. Apply the fix (one command)
+git apply <(curl -sL https://raw.githubusercontent.com/mghaby/0ad-lag-fix/main/0ad-lag-fix.patch)
+
+# 3. Build (~10–20 min first time)
 ./build/workspaces/update-workspaces.sh
 make -C build/workspaces/gcc/ config=release
 ```
 
+---
+
+### Linux (Ubuntu / Debian)
+
+```bash
+# 1. Install dependencies
+sudo apt install libboost-dev libcurl4-gnutls-dev libenet-dev \
+    libfmt-dev libfreetype-dev libgl-dev libminiupnpc-dev \
+    libogg-dev libopenal-dev libpng-dev libsdl2-dev libvorbis-dev \
+    libwxgtk3.2-dev libxml2-dev zlib1g-dev
+
+# 2. Clone 0 A.D.
+git clone --depth=1 https://gitea.wildfiregames.com/0ad/0ad.git
+cd 0ad
+
+# 3. Apply the fix
+git apply <(curl -sL https://raw.githubusercontent.com/mghaby/0ad-lag-fix/main/0ad-lag-fix.patch)
+
+# 4. Build (~10–20 min first time)
+./build/workspaces/update-workspaces.sh
+make -C build/workspaces/gcc/ config=release
+```
+
+---
+
 ## Multiplayer notes
 
-- **Every player must use the same patched build** — 0 A.D. uses
+- **Every player must use the same patched build.** 0 A.D. uses
   deterministic lock-step networking, so all clients must produce
   identical simulation results.
 - The patch makes no changes to saved-game format, map files, or
   game data — only C++ simulation logic.
-- If you get a "desync" error, someone in the lobby is on a different
-  build. Make sure everyone compiled from the same game version
-  (`git log --oneline -1` in their `0ad/` folder should match yours).
+- If you get a **desync** error, someone in the lobby is on a different
+  build. Make sure everyone compiled from the same game version —
+  run `git log --oneline -1` inside each person's `0ad/` folder before
+  applying the patch; the commit hash should match.
 
 ## Files changed
 
@@ -55,9 +124,3 @@ make -C build/workspaces/gcc/ config=release
 |---|---|
 | `source/simulation2/components/CCmpRangeManager.cpp` | LOS threshold + visibility early-exit |
 | `source/simulation2/components/CCmpUnitMotion_System.cpp` | Parallel unit movement |
-
-## Apply with one command
-
-```bash
-git apply <(curl -sL https://raw.githubusercontent.com/mghaby/0ad-lag-fix/main/0ad-lag-fix.patch)
-```
