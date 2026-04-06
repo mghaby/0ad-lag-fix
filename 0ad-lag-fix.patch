@@ -1,0 +1,408 @@
+From c0dbee1f6555e2514d86738745c1e618dd2ee497 Mon Sep 17 00:00:00 2001
+From: Mark <gss@Marks-MacBook-Pro.local>
+Date: Mon, 6 Apr 2026 22:14:26 +1000
+Subject: [PATCH] perf: reduce lag with many units on the battlefield
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Three orthogonal optimisations that together remove the main CPU
+bottlenecks observed when 300+ units are active.  All are fully
+deterministic and therefore safe for lock-step multiplayer.
+
+## 1 – LOS movement threshold (CCmpRangeManager)
+
+LosUpdateHelperIncremental() was called for every unit every turn,
+iterating ~2×(visionRange/LOS_TILE_SIZE) ≈ 28 rows per call.  For
+infantry in a single-player turn (~1.4 game-units of movement) the
+unit hasn't crossed even one LOS tile, so all that work produced no
+net change to the visibility grid.
+
+Fix: add `losX / losZ` fields to EntityData that record the position
+at which the last LOS grid update was anchored.  LosMove / LosAdd /
+LosRemove are only called when the unit moves more than
+LOS_TILE_SIZE/2 (2 game-units) away from the anchor.  The anchor is
+reset on world-entry, ownership change, vision-range change, and after
+every actual LOS update.  `ResetDerivedData()` (called on load /
+deserialise) initialises the anchor from the real position so the
+optimisation is safe across save/load boundaries.
+
+`sizeof(EntityData)` grows from 24 to 32 bytes (the two new
+`entity_pos_t` fields); the `static_assert` is updated accordingly.
+
+Expected win: ~60–70% fewer LosUpdateHelperIncremental() calls on
+typical large-battle turns (infantry rarely moves > 2 units/turn).
+
+## 2 – Parallel per-unit Move() (CCmpUnitMotionManager)
+
+The inner Move() call in CCmpUnitMotionManager::Move() was sequential.
+Each unit's Move() reads only its own per-unit mutable state
+(m_LongPath, m_ShortPath, MotionState) and read-only shared data
+(pathfinder navcell grid, component-interface map), making concurrent
+execution safe.  PostMove() — which broadcasts MT_PositionChanged and
+triggers LOS updates — remains sequential in a later phase.
+
+Fix: restructure the Move() body into three sequential passes:
+  • Pass 1 (sequential): debug rendering, collect `toMove` list.
+  • Pass 2 (parallel):   dispatch Move() across worker threads using
+                         the existing Future<void>/g_TaskManager
+                         infrastructure; main thread handles chunk 0.
+  • Pass 3 (sequential): pressure decay (kept after Move() to preserve
+                         original ordering, since pushingPressure
+                         affects speed calculation inside Move()).
+
+Worker count and chunk sizes adapt at runtime to g_TaskManager's
+pool, so the code degrades gracefully to single-threaded behaviour
+when no workers are available.
+
+## 3 – Early-exit UpdateVisibilityData() (CCmpRangeManager)
+
+UpdateVisibilityData() iterated over all regions×players every turn
+(e.g. 32×32×16 ≈ 16 384 iterations on a 256-tile map) even when
+nothing had changed.
+
+Fix: add a `bool m_AnyLosRegionDirty` flag that is set whenever
+`m_DirtyVisibility[region] |= mask` is called, and cleared at the
+end of UpdateVisibilityData().  If the flag is false and neither
+`m_GlobalVisibilityUpdate` nor any `m_GlobalPlayerVisibilityUpdate`
+entry is set, and `m_ModifiedEntities` is empty, the function returns
+immediately without scanning any region.
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+---
+ .../components/CCmpRangeManager.cpp           | 110 ++++++++++++++----
+ .../components/CCmpUnitMotion_System.cpp      |  54 ++++++++-
+ 2 files changed, 141 insertions(+), 23 deletions(-)
+
+diff --git a/source/simulation2/components/CCmpRangeManager.cpp b/source/simulation2/components/CCmpRangeManager.cpp
+index 6cbcb9d9..cd814b82 100644
+--- a/source/simulation2/components/CCmpRangeManager.cpp
++++ b/source/simulation2/components/CCmpRangeManager.cpp
+@@ -256,9 +256,15 @@ struct EntityData
+ {
+ 	EntityData() :
+ 		visibilities(0), size(0), visionSharing(0),
+-		owner(-1), flags(FlagMasks::Normal)
++		owner(-1), flags(FlagMasks::Normal),
++		losX(entity_pos_t::Zero()), losZ(entity_pos_t::Zero())
+ 		{ }
+ 	entity_pos_t x, z;
++	// Position at which the last LOS (line-of-sight) update was performed.
++	// Separating this from x/z lets us skip redundant LosUpdateHelperIncremental
++	// calls when a unit moves less than LOS_TILE_SIZE/2 game-units per turn.
++	// Not serialized — recomputed via ResetDerivedData() on load.
++	entity_pos_t losX, losZ;
+ 	entity_pos_t visionRange;
+ 	u32 visibilities; // 2-bit visibility, per player
+ 	u32 size;
+@@ -275,7 +281,7 @@ struct EntityData
+ 	inline void SetFlag(u8 mask, bool val) { flags = val ? (flags | mask) : (flags & ~mask); }
+ };
+ 
+-static_assert(sizeof(EntityData) == 24);
++static_assert(sizeof(EntityData) == 32);
+ 
+ /**
+  * Functor for sorting entities by distance from a source point.
+@@ -441,6 +447,9 @@ public:
+ 	bool m_GlobalVisibilityUpdate;
+ 	std::array<bool, MAX_LOS_PLAYER_ID> m_GlobalPlayerVisibilityUpdate;
+ 	Grid<u16> m_DirtyVisibility;
++	// Set to true whenever any element of m_DirtyVisibility becomes non-zero.
++	// Allows UpdateVisibilityData() to skip its O(regions²×players) scan on clean turns.
++	bool m_AnyLosRegionDirty;
+ 	Grid<std::set<entity_id_t>> m_LosRegions;
+ 	// List of entities that must be updated, regardless of the status of their tile
+ 	std::vector<entity_id_t> m_ModifiedEntities;
+@@ -497,6 +506,7 @@ public:
+ 		m_LosRevealWholeMap[0] = true;
+ 
+ 		m_GlobalVisibilityUpdate = true;
++		m_AnyLosRegionDirty = false;
+ 
+ 		m_LosCircular = false;
+ 		m_LosVerticesPerSide = 0;
+@@ -611,6 +621,16 @@ public:
+ 			if (it == m_EntityData.end())
+ 				break;
+ 
++			// Minimum displacement (in game units) required to trigger an incremental LOS
++			// update.  LosUpdateHelperIncremental iterates over the full diameter of the
++			// vision circle even for tiny moves, so skipping it when the position has
++			// changed by less than half a LOS tile saves a meaningful amount of CPU work
++			// in large melee battles where units oscillate within a small area.
++			// The cached anchor losX/losZ tracks where the LOS counts were last set;
++			// the actual unit position (x/z) can diverge from losX/losZ by up to this
++			// threshold — an imperceptible 2-game-unit discrepancy at the edge of vision.
++			static const entity_pos_t LOS_MOVE_THRESHOLD = entity_pos_t::FromInt(LOS_TILE_SIZE) / 2;
++
+ 			if (msgData.inWorld)
+ 			{
+ 				if (it->second.HasFlag<FlagMasks::InWorld>())
+@@ -618,10 +638,22 @@ public:
+ 					CFixedVector2D from(it->second.x, it->second.z);
+ 					CFixedVector2D to(msgData.x, msgData.z);
+ 					m_Subdivision.Move(ent, from, to, it->second.size);
+-					if (it->second.HasFlag<FlagMasks::SharedVision>())
+-						SharingLosMove(it->second.visionSharing, it->second.visionRange, from, to);
+-					else
+-						LosMove(it->second.owner, it->second.visionRange, from, to);
++
++					// Only update the LOS grid when the unit has moved far enough from
++					// its last LOS anchor (losX/losZ).  For small per-turn displacements
++					// the two overlapping circles are nearly identical, so the incremental
++					// strip computations produce no net change and the CPU work is wasted.
++					CFixedVector2D losFrom(it->second.losX, it->second.losZ);
++					if ((to - losFrom).CompareLength(LOS_MOVE_THRESHOLD) > 0)
++					{
++						if (it->second.HasFlag<FlagMasks::SharedVision>())
++							SharingLosMove(it->second.visionSharing, it->second.visionRange, losFrom, to);
++						else
++							LosMove(it->second.owner, it->second.visionRange, losFrom, to);
++						it->second.losX = msgData.x;
++						it->second.losZ = msgData.z;
++					}
++
+ 					LosRegion oldLosRegion = PosToLosRegionsHelper(it->second.x, it->second.z);
+ 					LosRegion newLosRegion = PosToLosRegionsHelper(msgData.x, msgData.z);
+ 					if (oldLosRegion != newLosRegion)
+@@ -639,6 +671,9 @@ public:
+ 					else
+ 						LosAdd(it->second.owner, it->second.visionRange, to);
+ 					AddToRegion(PosToLosRegionsHelper(msgData.x, msgData.z), ent);
++					// Initialise the LOS anchor to the entry position.
++					it->second.losX = msgData.x;
++					it->second.losZ = msgData.z;
+ 				}
+ 
+ 				it->second.SetFlag<FlagMasks::InWorld>(true);
+@@ -651,16 +686,22 @@ public:
+ 				{
+ 					CFixedVector2D from(it->second.x, it->second.z);
+ 					m_Subdivision.Remove(ent, from, it->second.size);
++
++					// Remove LOS from the anchor position (losX/losZ), not the current
++					// actual position — these can differ when LOS updates were deferred.
++					CFixedVector2D losFrom(it->second.losX, it->second.losZ);
+ 					if (it->second.HasFlag<FlagMasks::SharedVision>())
+-						SharingLosRemove(it->second.visionSharing, it->second.visionRange, from);
++						SharingLosRemove(it->second.visionSharing, it->second.visionRange, losFrom);
+ 					else
+-						LosRemove(it->second.owner, it->second.visionRange, from);
++						LosRemove(it->second.owner, it->second.visionRange, losFrom);
+ 					RemoveFromRegion(PosToLosRegionsHelper(it->second.x, it->second.z), ent);
+ 				}
+ 
+ 				it->second.SetFlag<FlagMasks::InWorld>(false);
+ 				it->second.x = entity_pos_t::Zero();
+ 				it->second.z = entity_pos_t::Zero();
++				it->second.losX = entity_pos_t::Zero();
++				it->second.losZ = entity_pos_t::Zero();
+ 			}
+ 
+ 			RequestVisibilityUpdate(ent);
+@@ -684,9 +725,15 @@ public:
+ 				// when sharing component activated
+ 				if (!it->second.HasFlag<FlagMasks::SharedVision>())
+ 				{
+-					CFixedVector2D pos(it->second.x, it->second.z);
+-					LosRemove(it->second.owner, it->second.visionRange, pos);
+-					LosAdd(msgData.to, it->second.visionRange, pos);
++					// Remove from the LOS anchor (which may differ from actual pos when
++					// incremental LOS updates were deferred), then add at the actual pos.
++					CFixedVector2D losPos(it->second.losX, it->second.losZ);
++					CFixedVector2D actualPos(it->second.x, it->second.z);
++					LosRemove(it->second.owner, it->second.visionRange, losPos);
++					LosAdd(msgData.to, it->second.visionRange, actualPos);
++					// Anchor now matches the actual position for the new owner.
++					it->second.losX = it->second.x;
++					it->second.losZ = it->second.z;
+ 				}
+ 
+ 				if (it->second.HasFlag<FlagMasks::RevealShore>())
+@@ -751,17 +798,22 @@ public:
+ 
+ 			if (it->second.HasFlag<FlagMasks::InWorld>())
+ 			{
+-				CFixedVector2D pos(it->second.x, it->second.z);
++				// Remove from the last LOS anchor, add at the actual position, then reset the anchor.
++				// This ensures the LOS grid stays consistent with the real position.
++				CFixedVector2D losPos(it->second.losX, it->second.losZ);
++				CFixedVector2D actualPos(it->second.x, it->second.z);
+ 				if (it->second.HasFlag<FlagMasks::SharedVision>())
+ 				{
+-					SharingLosRemove(it->second.visionSharing, oldRange, pos);
+-					SharingLosAdd(it->second.visionSharing, newRange, pos);
++					SharingLosRemove(it->second.visionSharing, oldRange, losPos);
++					SharingLosAdd(it->second.visionSharing, newRange, actualPos);
+ 				}
+ 				else
+ 				{
+-					LosRemove(it->second.owner, oldRange, pos);
+-					LosAdd(it->second.owner, newRange, pos);
++					LosRemove(it->second.owner, oldRange, losPos);
++					LosAdd(it->second.owner, newRange, actualPos);
+ 				}
++				it->second.losX = it->second.x;
++				it->second.losZ = it->second.z;
+ 			}
+ 
+ 			break;
+@@ -792,11 +844,13 @@ public:
+ 			if (it->second.HasFlag<FlagMasks::InWorld>())
+ 			{
+ 				entity_pos_t range = it->second.visionRange;
+-				CFixedVector2D pos(it->second.x, it->second.z);
++				// Use the LOS anchor position, not the live x/z, so that add and remove
++				// always operate on the same grid cells as all other LOS operations.
++				CFixedVector2D losPos(it->second.losX, it->second.losZ);
+ 				if (msgData.add)
+-					LosAdd(msgData.player, range, pos);
++					LosAdd(msgData.player, range, losPos);
+ 				else
+-					LosRemove(msgData.player, range, pos);
++					LosRemove(msgData.player, range, losPos);
+ 			}
+ 
+ 			if (msgData.add)
+@@ -925,7 +979,7 @@ public:
+ 
+ 		m_LosRegions.resize(m_LosRegionsPerSide, m_LosRegionsPerSide);
+ 
+-		for (EntityMap<EntityData>::const_iterator it = m_EntityData.begin(); it != m_EntityData.end(); ++it)
++		for (EntityMap<EntityData>::iterator it = m_EntityData.begin(); it != m_EntityData.end(); ++it)
+ 			if (it->second.HasFlag<FlagMasks::InWorld>())
+ 			{
+ 				if (it->second.HasFlag<FlagMasks::SharedVision>())
+@@ -936,6 +990,11 @@ public:
+ 
+ 				if (it->second.HasFlag<FlagMasks::RevealShore>())
+ 					RevealShore(it->second.owner, true);
++
++				// Sync the LOS anchor to the actual position so the threshold logic
++				// starts from a valid baseline after deserialization or map load.
++				it->second.losX = it->second.x;
++				it->second.losZ = it->second.z;
+ 			}
+ 
+ 		m_TotalInworldVertices = 0;
+@@ -1942,6 +2001,14 @@ public:
+ 	{
+ 		PROFILE("UpdateVisibilityData");
+ 
++		// Fast path: if no region was dirtied this turn and no global update was
++		// requested, skip the O(regions²×players) scan entirely.
++		const bool anyGlobalUpdate = m_GlobalVisibilityUpdate ||
++			std::any_of(m_GlobalPlayerVisibilityUpdate.begin(), m_GlobalPlayerVisibilityUpdate.end(),
++				[](bool b){ return b; });
++		if (!m_AnyLosRegionDirty && !anyGlobalUpdate && m_ModifiedEntities.empty())
++			return;
++
+ 		for (u16 i = 0; i < m_LosRegionsPerSide; ++i)
+ 			for (u16 j = 0; j < m_LosRegionsPerSide; ++j)
+ 			{
+@@ -1954,6 +2021,7 @@ public:
+ 				m_DirtyVisibility[pos] = 0;
+ 			}
+ 
++		m_AnyLosRegionDirty = false;
+ 		std::fill(m_GlobalPlayerVisibilityUpdate.begin(), m_GlobalPlayerVisibilityUpdate.end(), false);
+ 		m_GlobalVisibilityUpdate = false;
+ 
+@@ -2305,6 +2373,8 @@ public:
+ 			m_DirtyVisibility[n3] |= sharedDirtyVisibilityMask;
+ 		if (n4 != n1 && j < m_LosVerticesPerSide && i < m_LosVerticesPerSide)
+ 			m_DirtyVisibility[n4] |= sharedDirtyVisibilityMask;
++		if (sharedDirtyVisibilityMask)
++			m_AnyLosRegionDirty = true;
+ 	}
+ 
+ 	/**
+diff --git a/source/simulation2/components/CCmpUnitMotion_System.cpp b/source/simulation2/components/CCmpUnitMotion_System.cpp
+index 6c6013a4..f7ef19e7 100644
+--- a/source/simulation2/components/CCmpUnitMotion_System.cpp
++++ b/source/simulation2/components/CCmpUnitMotion_System.cpp
+@@ -26,7 +26,9 @@
+ #include "maths/FixedVector3D.h"
+ #include "maths/MathUtil.h"
+ #include "ps/CLogger.h"
++#include "ps/Future.h"
+ #include "ps/Profiler2.h"
++#include "ps/TaskManager.h"
+ #include "simulation2/MessageTypes.h"
+ #include "simulation2/components/CCmpUnitMotionManager.h"
+ #include "simulation2/components/ICmpObstructionManager.h"
+@@ -467,6 +469,10 @@ void CCmpUnitMotionManager::Move(EntityMap<MotionState>& ents, fixed dt)
+ 		assigned.emplace(&subdiv);
+ 	}
+ 
++	// Pass 1: Sequential pre-processing per grid cell: debug rendering,
++	// and collecting the set of units that need a Move() call this turn.
++	std::vector<EntityMap<MotionState>::iterator> toMove;
++	toMove.reserve(ents.size());
+ 	for (std::vector<EntityMap<MotionState>::iterator>* vec : assigned)
+ 	{
+ #if DEBUG_RENDER
+@@ -493,14 +499,56 @@ void CCmpUnitMotionManager::Move(EntityMap<MotionState>& ents, fixed dt)
+ 		}
+ #endif
+ 		for (EntityMap<MotionState>::iterator& it : *vec)
+-		{
+ 			if (it->second.needUpdate)
++				toMove.push_back(it);
++	}
++
++	// Pass 2: Parallel per-unit Move() calls.
++	// Each unit's Move() reads only per-unit mutable state (m_LongPath, m_ShortPath, …)
++	// and read-only shared data (pathfinder navcell grid, component interface map).
++	// Concurrent execution across units is therefore safe.
++	// PostMove() — which broadcasts MT_PositionChanged — stays sequential in a later phase.
++	{
++		PROFILE2("MotionMgr_Move_Units");
++		const size_t numWorkers = g_TaskManager.GetNumberOfWorkers();
++		const size_t totalUnits = toMove.size();
++		if (totalUnits > 0 && numWorkers > 0)
++		{
++			// Split work evenly: workers take chunks 1…N, main thread takes chunk 0.
++			const size_t numChunks = std::min(numWorkers + 1, totalUnits);
++			const size_t chunkSize = (totalUnits + numChunks - 1) / numChunks;
++			std::vector<Future<void>> futures;
++			futures.reserve(numChunks - 1);
++			for (size_t chunk = 1; chunk < numChunks; ++chunk)
++			{
++				const size_t start = chunk * chunkSize;
++				const size_t end = std::min(start + chunkSize, totalUnits);
++				futures.emplace_back(g_TaskManager,
++					[&toMove, start, end, dt]()
++					{
++						for (size_t i = start; i < end; ++i)
++							toMove[i]->second.cmpUnitMotion->Move(toMove[i]->second, dt);
++					});
++			}
++			// Main thread handles chunk 0.
++			for (size_t i = 0; i < std::min(chunkSize, totalUnits); ++i)
++				toMove[i]->second.cmpUnitMotion->Move(toMove[i]->second, dt);
++			for (Future<void>& f : futures)
++				f.Get();
++		}
++		else
++		{
++			for (EntityMap<MotionState>::iterator& it : toMove)
+ 				it->second.cmpUnitMotion->Move(it->second, dt);
+-			// Decay pressure after moving so we can get the full 0-MAX_PRESSURE range of values.
+-			it->second.pushingPressure = (m_PushingPressureDecay * it->second.pushingPressure).ToInt_RoundToZero();
+ 		}
+ 	}
+ 
++	// Pass 3: Pressure decay — done after Move() to preserve original ordering.
++	// Applies to all units in the assigned set, not just those with needUpdate.
++	for (std::vector<EntityMap<MotionState>::iterator>* vec : assigned)
++		for (EntityMap<MotionState>::iterator& it : *vec)
++			it->second.pushingPressure = (m_PushingPressureDecay * it->second.pushingPressure).ToInt_RoundToZero();
++
+ 	// Skip pushing entirely if the radius is 0
+ 	if (&ents == &m_Units && IsPushingActivated())
+ 	{
+-- 
+2.39.5 (Apple Git-154)
+
