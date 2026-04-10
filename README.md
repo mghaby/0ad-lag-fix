@@ -30,18 +30,18 @@ Once the above are installed, open a **Git Bash** or **Command Prompt** window a
 
 ```bat
 :: 1. Clone 0 A.D.
-git clone --depth=1 https://gitea.wildfiregames.com/0ad/0ad.git
-cd 0ad
+1. git clone --depth=1 https://gitea.wildfiregames.com/0ad/0ad.git
+2. cd 0ad
 
 :: 2. Download the lag-fix patch and apply it
-curl -L https://raw.githubusercontent.com/mghaby/0ad-lag-fix/main/0ad-lag-fix.patch -o 0ad-lag-fix.patch
-git apply 0ad-lag-fix.patch
+3. curl -L https://raw.githubusercontent.com/mghaby/0ad-lag-fix/main/0ad-lag-fix.patch -o 0ad-lag-fix.patch
+4. git apply 0ad-lag-fix.patch
 
 :: 3. Download prebuilt Windows libraries (~500 MB, takes a few minutes)
-libraries\get-windows-libs.bat
+5. libraries\get-windows-libs.bat
 
 :: 4. Generate the Visual Studio 2022 solution
-build\workspaces\update-workspaces.bat
+6. build\workspaces\update-workspaces.bat
 ```
 
 Then build the game:
